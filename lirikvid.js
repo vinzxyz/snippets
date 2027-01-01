@@ -1058,31 +1058,99 @@ function parseLrc(lrc) {
 function cleanTitle(title) {
   return String(title || "").replace(/\[[^\]]*\]|\([^)]*(official|video|audio|lyrics?|mv|hd)[^)]*\)/gi, " ").replace(/\s+/g, " ").trim();
 }
+const minedTitleCache = new Map();
+function stripDiacritics(s) {
+  return String(s || "").normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/đ/g, "d").replace(/Đ/g, "D");
+}
+function titleParts(s) {
+  const out = [];
+  const str = String(s || "");
+  for (const m of str.matchAll(/[《【「]([^》】」]{2,60})[》】」]/g)) out.push(m[1].trim());
+  for (const m of str.matchAll(/\(([^)]{2,60})\)/g)) out.push(m[1].trim());
+  for (const p of str.split(/\s*[×✕|/]\s*|\s+-\s+/)) if (p.trim().length >= 3) out.push(p.trim());
+  return out;
+}
+function isSpecificTry(q) {
+  const cjk = String(q).match(/[぀-ヿ㐀-鿿가-힯]/g);
+  return (cjk && cjk.length >= 3) || titleTokens(q).length >= 3;
+}
+async function mineOriginalTitles(query, clean) {
+  const key = `${query}|${clean}`;
+  if (minedTitleCache.has(key)) return minedTitleCache.get(key);
+  const found = [];
+  const freq = new Map();
+  const add = t => {
+    const v = String(t || "").trim();
+    if (v.length < 2 || v.length > 60) return;
+    const k = v.toLowerCase();
+    if (!freq.has(k)) found.push(v);
+    freq.set(k, (freq.get(k) || 0) + 1);
+  };
+  for (const q of [...new Set([query, clean].filter(Boolean))]) {
+    try {
+      const videos = await searchYouTubeScrape(q);
+      for (const v of videos.slice(0, 12)) {
+        for (const p of titleParts(v.title)) if (/[぀-ヿ㐀-鿿가-힯]/.test(p)) add(p.replace(/[^\p{L}\p{N}\s·・-]/gu, " ").replace(/\s+/g, " ").trim());
+        for (const m of String(v.title || "").matchAll(/[぀-ヿ㐀-鿿가-힯][぀-ヿ㐀-鿿가-힯·・\s]{1,30}/g)) add(m[0].trim());
+      }
+    } catch {}
+  }
+  const out = [...found].sort((a, b) => (freq.get(b.toLowerCase()) || 0) - (freq.get(a.toLowerCase()) || 0)).slice(0, 6);
+  minedTitleCache.set(key, out);
+  return out;
+}
 async function fetchLyrics(query, title, opts = {}) {
   const artist = String(opts.artist || "").trim();
   const audioDuration = Number(opts.audioDuration) || 0;
   const clean = cleanTitle(title);
-  const tries = [...new Set([artist && clean ? `${artist} ${clean}` : "", clean, artist ? `${query} ${artist}` : "", query].filter(Boolean))];
+  const baseTries = [artist && clean ? `${artist} ${clean}` : "", clean, artist ? `${query} ${artist}` : "", query, ...titleParts(clean), ...titleParts(query)];
+  const tries = [...new Set(baseTries.flatMap(t => t ? [t, stripDiacritics(t)] : []).filter(Boolean))];
   const byId = new Map();
-  for (const q of tries) {
+  const searchLrclib = async q => {
     const res = await fetch("https://lrclib.net/api/search?q=" + encodeURIComponent(q), {
       headers: {
         "User-Agent": "lirikvid"
       }
     }).catch(() => null);
-    if (!res || !res.ok) continue;
+    if (!res || !res.ok) return;
     const list = await res.json().catch(() => []);
     for (const x of Array.isArray(list) ? list : []) {
       const key = x.id ?? `${x.trackName}|${x.artistName}|${x.duration}`;
-      if (!byId.has(key)) byId.set(key, x);
+      const prev = byId.get(key);
+      if (!prev) byId.set(key, {
+        x,
+        specific: isSpecificTry(q)
+      });else if (isSpecificTry(q)) prev.specific = true;
     }
-    const cocok = [...byId.values()].some(x => x.syncedLyrics && audioDuration > 40 && Number(x.duration) >= 30 && Math.abs(Number(x.duration) - audioDuration) <= 8);
-    if (cocok) break;
+  };
+  const hasCloseSynced = () => [...byId.values()].some(({x}) => x.syncedLyrics && audioDuration > 40 && Number(x.duration) >= 30 && Math.abs(Number(x.duration) - audioDuration) <= 8);
+  for (const q of tries) {
+    await searchLrclib(q);
+    if (hasCloseSynced()) break;
+  }
+  if (!hasCloseSynced() && audioDuration > 40) {
+    for (const mined of await mineOriginalTitles(query, clean)) {
+      await searchLrclib(mined);
+      if (hasCloseSynced()) break;
+    }
   }
   const wanted = `${query} ${clean} ${artist}`;
   const q = String(query || "").toLowerCase();
+  const medianByTrack = new Map();
+  const groups = new Map();
+  for (const {x} of byId.values()) {
+    if (!x.syncedLyrics || !(Number(x.duration) >= 30)) continue;
+    const gk = `${x.trackName || ""}|${x.artistName || ""}`.toLowerCase().replace(/[^\p{L}\p{N}|]+/gu, "");
+    if (!groups.has(gk)) groups.set(gk, []);
+    groups.get(gk).push(Number(x.duration));
+  }
+  for (const [gk, ds] of groups) {
+    if (ds.length < 3) continue;
+    const sorted = [...ds].sort((a, b) => a - b);
+    medianByTrack.set(gk, sorted[Math.floor(sorted.length / 2)]);
+  }
   let best = null;
-  for (const x of byId.values()) {
+  for (const {x, specific} of byId.values()) {
     const synced = Boolean(x.syncedLyrics);
     if (!synced) continue;
     if (audioDuration > 40 && Number(x.duration) >= 30 && Math.abs(Number(x.duration) - audioDuration) > 8) continue;
@@ -1101,6 +1169,8 @@ async function fetchLyrics(query, title, opts = {}) {
         score -= 10;
       }
     }
+    const median = medianByTrack.get(`${x.trackName || ""}|${x.artistName || ""}`.toLowerCase().replace(/[^\p{L}\p{N}|]+/gu, ""));
+    if (median && candDur >= 30 && rel < 0.5) score -= Math.min(60, Math.abs(candDur - median) * 4);
     const name = `${x.trackName || ""} ${x.albumName || ""}`.toLowerCase();
     for (const junk of ["acoustic", "live", "remix", "cover", "karaoke", "instrumental"]) {
       if (name.includes(junk) && !q.includes(junk) && !String(title || "").toLowerCase().includes(junk)) score -= 20;
@@ -1110,10 +1180,12 @@ async function fetchLyrics(query, title, opts = {}) {
       score,
       rel,
       synced,
-      durationDiff
+      durationDiff,
+      specific
     };
   }
-  if (!best || best.rel < 0.5) {
+  const closeEnough = best && best.synced && best.specific && best.durationDiff !== null && (best.durationDiff <= 3 || (best.durationDiff <= 8 && best.rel >= 0.25));
+  if (!best || (best.rel < 0.5 && !closeEnough)) {
     throw new Error("Liriknya nggak ketemu. Coba judul + nama artisnya ya.");
   }
   const {
@@ -1660,7 +1732,7 @@ async function runLirikvid(ctx = {}) {
         const artistTokens = titleTokens(lir.artistName);
         const hay = new Set(titleTokens(`${cand.info.title} ${cand.info.author || ""}`));
         const artistMatch = artistTokens.length ? artistTokens.filter(x => hay.has(x)).length / artistTokens.length : 0;
-        const pairScore = artistMatch * 60 - (lir.durationDiff || 0) * 4 + (cand.score || 0) * 0.2 + (candidates.length - ci) * 2;
+        const pairScore = artistMatch * 60 - (lir.durationDiff || 0) * 4 + (cand.score || 0) * 0.2 + (candidates.length - ci) * 3;
         if (!chosen || pairScore > chosen.pairScore) chosen = {
           ...cand,
           lirik: lir,
