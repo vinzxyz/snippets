@@ -1162,30 +1162,179 @@ function isSpecificTry(q) {
   const cjk = String(q).match(/[぀-ヿ㐀-鿿가-힯]/g);
   return (cjk && cjk.length >= 3) || titleTokens(q).length >= 3;
 }
+const NON_LATIN_RUN = /[぀-ヿ㐀-鿿가-힯؀-ۿ฀-๿ऀ-ॿ][぀-ヿ㐀-鿿가-힯؀-ۿ฀-๿ऀ-ॿ·・\s]{1,40}/g;
+function nonLatinRuns(text) {
+  const out = [];
+  for (const p of titleParts(text)) {
+    const clean = p.replace(/[^\p{L}\p{N}\s·・-]/gu, " ").replace(/\s+/g, " ").trim();
+    const letters = clean.match(/\p{L}/gu) || [];
+    const nonLatin = clean.match(/[぀-ヿ㐀-鿿가-힯؀-ۿ฀-๿ऀ-ॿ]/g) || [];
+    if (letters.length && nonLatin.length / letters.length >= 0.6) out.push(clean);
+  }
+  for (const m of String(text || "").matchAll(NON_LATIN_RUN)) out.push(m[0].trim());
+  return out.filter(v => v.length >= 2 && v.length <= 60);
+}
+const scTitleCache = new Map();
+async function searchSoundCloudTitles(query) {
+  const key = String(query || "").toLowerCase().trim();
+  if (!key) return [];
+  if (scTitleCache.has(key)) return scTitleCache.get(key);
+  let out = [];
+  try {
+    const cid = await soundCloudClientId();
+    const { data } = await axios.get("https://api-v2.soundcloud.com/search/tracks", {
+      timeout: 30000,
+      headers: { "User-Agent": UA },
+      params: { q: query, client_id: cid, limit: 50 }
+    });
+    out = (Array.isArray(data?.collection) ? data.collection : []).map(t => ({
+      title: t.title || "",
+      author: t.user?.username || "",
+      duration: (Number(t.duration) || 0) / 1000
+    })).filter(t => t.title);
+  } catch {}
+  scTitleCache.set(key, out);
+  return out;
+}
+function queryFragments(query) {
+  const toks = queryTokens(query);
+  const out = [];
+  const add = q => { const v = String(q || "").trim(); if (v && !out.includes(v)) out.push(v); };
+  add(query);
+  if (toks.length >= 2) add(toks.slice(-2).join(" "));
+  if (toks.length >= 3) add(toks.slice(0, 2).join(" "));
+  if (toks.length >= 3) add(toks.filter((_, i) => i !== 0).join(" "));
+  if (toks.length >= 3) add(toks.filter((_, i) => i !== toks.length - 1).join(" "));
+  return out;
+}
+async function searchLrclibRaw(q) {
+  try {
+    const res = await fetch("https://lrclib.net/api/search?q=" + encodeURIComponent(q), {
+      headers: { "User-Agent": "lirikvid" },
+      signal: AbortSignal.timeout(20000)
+    });
+    if (!res.ok) return [];
+    const list = await res.json().catch(() => []);
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return [];
+  }
+}
+async function webSearchTexts(query) {
+  try {
+    const res = await fetch("https://www.bing.com/search?q=" + encodeURIComponent(`"${query}" song lyrics`), {
+      headers: { "User-Agent": UA },
+      signal: AbortSignal.timeout(20000)
+    });
+    if (!res.ok) return [];
+    const html = await res.text();
+    const out = [];
+    for (const m of html.matchAll(/<(?:h2|p)[^>]*>([\s\S]*?)<\/(?:h2|p)>/gi)) {
+      const t = m[1].replace(/<[^>]+>/g, " ").replace(/&amp;/g, "&").replace(/&quot;/g, "\"").replace(/&#39;/g, "'").replace(/\s+/g, " ").trim();
+      if (t.length >= 4) out.push(t);
+    }
+    return out.slice(0, 30);
+  } catch {
+    return [];
+  }
+}
 async function mineOriginalTitles(query, clean) {
-  const key = `${query}|${clean}`;
+  const key = String(query || "").toLowerCase().trim();
   if (minedTitleCache.has(key)) return minedTitleCache.get(key);
   const found = [];
   const freq = new Map();
-  const add = t => {
+  const add = (t, w = 1) => {
     const v = String(t || "").trim();
     if (v.length < 2 || v.length > 60) return;
     const k = v.toLowerCase();
     if (!freq.has(k)) found.push(v);
-    freq.set(k, (freq.get(k) || 0) + 1);
+    freq.set(k, (freq.get(k) || 0) + w);
   };
   for (const q of [...new Set([query, clean].filter(Boolean))]) {
     try {
       const videos = await searchYouTubeScrape(q);
-      for (const v of videos.slice(0, 12)) {
-        for (const p of titleParts(v.title)) if (/[぀-ヿ㐀-鿿가-힯]/.test(p)) add(p.replace(/[^\p{L}\p{N}\s·・-]/gu, " ").replace(/\s+/g, " ").trim());
-        for (const m of String(v.title || "").matchAll(/[぀-ヿ㐀-鿿가-힯][぀-ヿ㐀-鿿가-힯·・\s]{1,30}/g)) add(m[0].trim());
-      }
+      for (const v of videos.slice(0, 12)) for (const run of nonLatinRuns(v.title)) add(run, 2);
     } catch {}
   }
-  const out = [...found].sort((a, b) => (freq.get(b.toLowerCase()) || 0) - (freq.get(a.toLowerCase()) || 0)).slice(0, 6);
+  for (const q of queryFragments(query)) {
+    for (const t of await searchSoundCloudTitles(q)) {
+      for (const run of nonLatinRuns(t.title)) add(run, 2);
+      for (const run of nonLatinRuns(t.author)) add(run, 1);
+    }
+    if (found.length) break;
+  }
+  const score = v => (freq.get(v.toLowerCase()) || 0) + Math.min(6, v.length);
+  const out = [...found].sort((a, b) => score(b) - score(a)).slice(0, 8);
   minedTitleCache.set(key, out);
   return out;
+}
+async function discoverOriginalLyric(query, candidateInfos = []) {
+  const sources = [];
+  for (const info of candidateInfos || []) sources.push({ text: `${info?.title || ""} ${info?.author || info?.channel || ""}`, weight: 3 });
+  for (const q of queryFragments(query)) {
+    for (const t of await searchSoundCloudTitles(q)) sources.push({ text: `${t.title} ${t.author}`, weight: 2 });
+  }
+  for (const q of queryFragments(query).slice(1)) {
+    for (const x of (await searchLrclibRaw(q)).slice(0, 10)) sources.push({ text: `${x.trackName || ""} ${x.artistName || ""}`, weight: 1 });
+  }
+  for (const t of await webSearchTexts(query)) sources.push({ text: t, weight: 1 });
+  const freq = new Map();
+  const cooccur = new Map();
+  for (const { text, weight } of sources) {
+    const runs = [...new Set(nonLatinRuns(text).map(v => v.trim()).filter(v => v.length >= 2))];
+    for (const run of runs) {
+      freq.set(run, (freq.get(run) || 0) + weight);
+      if (!cooccur.has(run)) cooccur.set(run, new Set());
+      for (const other of runs) if (other !== run) cooccur.get(run).add(other);
+    }
+  }
+  const mined = [...freq.keys()].sort((a, b) => ((freq.get(b) || 0) + Math.min(6, b.length)) - ((freq.get(a) || 0) + Math.min(6, a.length))).slice(0, 10);
+  console.error(`[LIRIKVID] gali judul asli (YouTube tidak dipakai): sumber=${sources.length} kandidat=${mined.join(" | ") || "-"}`);
+  let best = null;
+  for (const term of mined) {
+    const list = await searchLrclibRaw(term);
+    const variants = new Map();
+    for (const x of list) {
+      if (!x.syncedLyrics || !(Number(x.duration) >= 60) || Number(x.duration) > 900) continue;
+      const gk = `${x.trackName || ""}|${x.artistName || ""}`.toLowerCase();
+      if (!variants.has(gk)) variants.set(gk, []);
+      variants.get(gk).push(Number(x.duration));
+    }
+    for (const x of list) {
+      if (!x.syncedLyrics || !(Number(x.duration) >= 60) || Number(x.duration) > 900) continue;
+      const lines = parseLrc(x.syncedLyrics);
+      if (lines.length < 4) continue;
+      const trackNorm = normalizeIdentity(x.trackName);
+      const artistNorm = normalizeIdentity(x.artistName);
+      const termNorm = normalizeIdentity(term);
+      let score = 0;
+      if (trackNorm === termNorm) score += 50;
+      else if (trackNorm.includes(termNorm)) score += 30;
+      if (artistNorm.includes(termNorm)) score += 40;
+      for (const other of cooccur.get(term) || []) {
+        const otherNorm = normalizeIdentity(other);
+        if (otherNorm.length >= 2 && (trackNorm.includes(otherNorm) || artistNorm.includes(otherNorm))) score += 50;
+      }
+      if (score < 50) continue;
+      const ds = (variants.get(`${x.trackName || ""}|${x.artistName || ""}`.toLowerCase()) || []).sort((a, b) => a - b);
+      const median = ds.length ? ds[Math.floor(ds.length / 2)] : Number(x.duration);
+      score -= Math.min(20, Math.abs(Number(x.duration) - median));
+      if (!best || score > best.score) best = { x, lines, score };
+    }
+  }
+  if (!best) {
+    console.error("[LIRIKVID] gali judul asli: tidak ketemu lirik sinkron yang cocok");
+    return null;
+  }
+  console.error(`[LIRIKVID] gali judul asli ketemu: lirik="${best.x.trackName || ""}" - ${best.x.artistName || ""} (${Math.round(Number(best.x.duration) || 0)}dtk, skor=${Math.round(best.score)})`);
+  return {
+    lines: best.lines,
+    trackName: best.x.trackName,
+    artistName: best.x.artistName,
+    synced: true,
+    duration: Number(best.x.duration) || 0,
+    durationDiff: null
+  };
 }
 async function fetchLyrics(query, title, opts = {}) {
   const artist = String(opts.artist || "").trim();
@@ -1852,12 +2001,14 @@ async function runLirikvid(ctx = {}) {
     let chosen = null;
       let crossLangLyric = null;
       const seenAudio = new Set();
+      const seenInfos = [];
       const tryCandidates = async (candidates, lyricQuery) => {
         for (let ci = 0; ci < candidates.length; ci++) {
           const cand = candidates[ci];
           const audioKey = `${cand.info.title || ""}|${cand.info.author || cand.info.channel || ""}`.toLowerCase();
           if (seenAudio.has(audioKey)) { console.error("[LIRIKVID] kandidat dilewati (duplikat):", cand.info.title, "-", cand.info.author || cand.info.channel || ""); continue; }
           seenAudio.add(audioKey);
+          seenInfos.push(cand.info);
           const dur = await probeAudioDuration(cand.audio);
           console.error(`[LIRIKVID] kandidat audio: "${cand.info.title || ""}" - ${cand.info.author || cand.info.channel || ""} sumber=${cand.info.source || "?"} durasi=${Math.round(dur)}dtk${cand.preview ? " preview" : ""}`);
           try {
@@ -1886,6 +2037,9 @@ async function runLirikvid(ctx = {}) {
         }
       };
       await tryCandidates(await fetchPlayCandidates(query), query);
+      if ((!chosen || chosen.pairScore < 0) && !crossLangLyric) {
+        try { crossLangLyric = await discoverOriginalLyric(query, seenInfos); } catch (e) { console.error("[LIRIKVID gali judul asli gagal]", e?.message || e); }
+      }
       if ((!chosen || chosen.pairScore < 0) && crossLangLyric) {
         const originalQuery = `${crossLangLyric.trackName || ""} ${crossLangLyric.artistName || ""}`.trim();
         if (originalQuery && originalQuery.toLowerCase() !== query.toLowerCase()) {
@@ -1964,6 +2118,7 @@ handler.runCase = (conn, m, text) => runLirikvid({
 });
 handler._renderLirikVideo = renderLirikVideo;
 handler._fetchLyrics = fetchLyrics;
+handler._discoverOriginalLyric = discoverOriginalLyric;
 handler._fetchPlay = fetchPlay;
 handler._fetchPlayCandidates = fetchPlayCandidates;
 handler._fetchSoundCloudCandidates = fetchSoundCloudCandidates;
