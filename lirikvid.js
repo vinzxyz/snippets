@@ -559,7 +559,14 @@ async function getThumb(video) {
 const QUERY_STOPWORDS = new Set(["lagu", "music", "musik", "official", "audio", "video", "lirik", "lyrics", "lyric", "full", "bass", "viral", "tiktok", "terbaru", "download", "mp3", "hd", "hq", "yang", "dan", "the", "a", "an"]);
 const JUNK_TITLE_WORDS = ["challenge", "gift", "unboxing", "reaction", "prank", "gameplay", "tutorial", "shorts", "karaoke", "instrumental", "sped up", "nightcore", "ringtone", "meme", "compilation funny"];
 function titleTokens(s) {
-  return String(s || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").split(/[^a-z0-9]+/).filter(t => t.length >= 2);
+  const str = String(s || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+  const tokens = str.split(/[^a-z0-9]+/).filter((t) => t.length >= 2);
+  for (const m of str.matchAll(/[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af]+/g)) {
+    const run = m[0];
+    if (run.length === 1) tokens.push(run);
+    for (let i = 0; i + 1 < run.length; i++) tokens.push(run.slice(i, i + 2));
+  }
+  return tokens;
 }
 function queryTokens(query) {
   const all = titleTokens(query);
@@ -574,6 +581,52 @@ function relevance(query, video) {
   const matched = wanted.filter(t => haystack.has(t)).length;
   return matched / wanted.length;
 }
+
+const TRAD_TO_SIMP = { "麼": "么", "辭": "辞", "門": "门", "憶": "忆", "麼君": "么君", "鄧": "邓", "寓": "寓", "什麼": "什么", "這": "这", "裡": "里", "愛": "爱", "國": "国", "樂": "乐", "聲": "声", "聽": "听", "說": "说", "誰": "谁", "夢": "梦", "淚": "泪", "風": "风", "雲": "云", "龍": "龙", "鳳": "凤", "蘭": "兰", "華": "华", "葉": "叶", "櫻": "樱" };
+function normalizeIdentity(s) {
+  let out = String(s || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/đ/g, "d");
+  for (const [trad, simp] of Object.entries(TRAD_TO_SIMP)) out = out.split(trad).join(simp);
+  return out.replace(/[^a-z0-9\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af\u0600-\u06ff\u0e00-\u0e7f\u0900-\u097f]+/g, "");
+}
+function artistAliases(name) {
+  const raw = String(name || "");
+  const parts = [raw.replace(/\([^)]*\)/g, " "), ...[...raw.matchAll(/\(([^)]+)\)/g)].map((m) => m[1])];
+  const out = [];
+  for (const part of parts) {
+    for (const piece of part.split(/\s*(?:;|,|\/|&|\bfeat\.?\b|\bft\.?\b|\bwith\b|\bx\b)\s*/i)) {
+      const v = piece.trim();
+      if (v.length >= 2) out.push(v);
+    }
+  }
+  return [...new Set(out)];
+}
+function artistIdentityMatch(lyricArtist, audioTitle, audioAuthor) {
+  const hay = normalizeIdentity(`${audioTitle || ""} ${audioAuthor || ""}`);
+  if (!hay) return false;
+  const hayTokens = new Set(titleTokens(`${audioTitle || ""} ${audioAuthor || ""}`));
+  for (const alias of artistAliases(lyricArtist)) {
+    const norm = normalizeIdentity(alias);
+    if (norm.length < 2) continue;
+    if (hay.includes(norm)) return true;
+    const nonLatin = norm.match(/[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af\u0600-\u06ff\u0e00-\u0e7f\u0900-\u097f]/g) || [];
+    if (nonLatin.length >= 2) {
+      const chars = [...new Set(nonLatin)];
+      const hit = chars.filter((c) => hay.includes(c)).length;
+      if (hit >= 2 && hit / chars.length >= 0.6) return true;
+      continue;
+    }
+    const toks = titleTokens(alias);
+    if (toks.length && toks.filter((t) => hayTokens.has(t)).length / toks.length >= 0.5) return true;
+  }
+  return false;
+}
+const VERSION_MARKERS = ["remix", "dj版", "dj 版", "合唱", "伴奏", "节奏版", "降速版", "加速版", "翻唱", "slowed", "sped up", "nightcore", "mashup", "karaoke", "instrumental", "cover", "bootleg", "rearrangement", "tribute"];
+function hasVersionMarker(title, query) {
+  const name = String(title || "").toLowerCase();
+  const q = String(query || "").toLowerCase();
+  return VERSION_MARKERS.some((w) => name.includes(w) && !q.includes(w));
+}
+
 function scoreVideo(query, video, index, wantLong) {
   const rel = relevance(query, video);
   let score = rel * 100 - index * 1.5;
@@ -781,7 +834,7 @@ async function fetchSoundCloudCandidates(query, limit = 4) {
       params: {
         q: q2,
         client_id: cid,
-        limit: 20
+        limit: 50
       }
     }).catch(() => ({
       data: {}
@@ -792,16 +845,10 @@ async function fetchSoundCloudCandidates(query, limit = 4) {
     collection: [...byId.values()]
   };
   const q = String(query || "").toLowerCase();
-  const junk = ["remix", "slowed", "reverb", "sped up", "nightcore", "karaoke", "instrumental", "backing track", "cover", "live", "acoustic", "dj ", "breakbeat", "funkot", "koplo", "keroncong", "guitar", "acapella", "edit audio", "looped", "chip", "pitched", "demo", "music video", "official video", "rearrangement", "mashup", "tribute"];
+  const junk = ["remix", "slowed", "reverb", "sped up", "nightcore", "karaoke", "instrumental", "backing track", "cover", "live", "acoustic", "dj ", "breakbeat", "funkot", "koplo", "keroncong", "guitar", "acapella", "edit audio", "looped", "chip", "pitched", "demo", "music video", "official video", "rearrangement", "mashup", "tribute", "dj版", "合唱", "伴奏", "节奏版", "降速版", "加速版", "翻唱"];
   const cands = (j.collection || []).filter(t => t.duration >= 60000 && t.duration <= 900000).map(t => {
     const plain = (t.media?.transcodings || []).filter(x => x.format?.protocol === "hls" || x.format?.protocol === "progressive");
-    let score = relevance(query, {
-      title: t.title,
-      author: ""
-    }) * 100 + relevance(query, {
-      title: "",
-      author: t.user?.username
-    }) * 10;
+    let score = relevance(query, { title: t.title, author: "" }) * 70 + relevance(query, { title: t.title, author: t.user?.username }) * 30 + relevance(query, { title: "", author: t.user?.username }) * 10;
     const name = `${t.title || ""} ${t.user?.username || ""}`.toLowerCase();
     for (const w of junk) if (name.includes(w) && !q.includes(w)) score -= 35;
     return {
@@ -809,7 +856,7 @@ async function fetchSoundCloudCandidates(query, limit = 4) {
       plain,
       score
     };
-  }).filter(c => c.plain.length && c.score >= 40).sort((a, b) => b.score - a.score).slice(0, 6);
+  }).filter(c => c.plain.length && c.score >= 40).sort((a, b) => b.score - a.score).slice(0, 8);
   const results = [];
   let lastErr = null;
   for (const {
@@ -1761,30 +1808,54 @@ async function runLirikvid(ctx = {}) {
   if (!query) return replySafe(`Contoh:\n${activePrefix + command} dear god avenged sevenfold`);
   await react("🕐");
   try {
-    const candidates = await fetchPlayCandidates(query);
     let chosen = null;
-    for (let ci = 0; ci < candidates.length; ci++) {
-      const cand = candidates[ci];
-      const dur = await probeAudioDuration(cand.audio);
-      try {
-        const lir = await fetchLyrics(query, cand.info.title, {
-          artist: cand.info.author || cand.info.channel || "",
-          audioDuration: cand.preview ? cand.info.fullDuration || 0 : dur
-        });
-        const artistTokens = titleTokens(lir.artistName);
-        const hay = new Set(titleTokens(`${cand.info.title} ${cand.info.author || ""}`));
-        const artistMatch = artistTokens.length ? artistTokens.filter(x => hay.has(x)).length / artistTokens.length : 0;
-        const pairScore = artistMatch * 60 - (lir.durationDiff || 0) * 4 + (cand.score || 0) * 0.2 + (candidates.length - ci) * 3;
-        if (!chosen || pairScore > chosen.pairScore) chosen = {
-          ...cand,
-          lirik: lir,
-          pairScore
-        };
-      } catch (e) {
-        console.error("[LIRIKVID kandidat]", cand.info.title, e?.message || e);
+      let crossLangLyric = null;
+      const seenAudio = new Set();
+      const tryCandidates = async (candidates, lyricQuery) => {
+        for (let ci = 0; ci < candidates.length; ci++) {
+          const cand = candidates[ci];
+          const audioKey = `${cand.info.title || ""}|${cand.info.author || cand.info.channel || ""}`.toLowerCase();
+          if (seenAudio.has(audioKey)) continue;
+          seenAudio.add(audioKey);
+          const dur = await probeAudioDuration(cand.audio);
+          try {
+            const lir = await fetchLyrics(lyricQuery, cand.info.title, {
+              artist: cand.info.author || cand.info.channel || "",
+              audioDuration: cand.preview ? (cand.info.fullDuration || 0) : dur,
+            });
+            const crossLang = isMostlyNonLatin(lir.lines);
+            const sameArtist = artistIdentityMatch(lir.artistName, cand.info.title, cand.info.author || cand.info.channel || "");
+            if (crossLang && !crossLangLyric) crossLangLyric = lir;
+            if (crossLang && !sameArtist) {
+              console.error("[LIRIKVID pasangan ditolak] artis audio beda dari artis lirik:", cand.info.title, "-", cand.info.author || cand.info.channel || "", "vs", lir.trackName, "-", lir.artistName);
+              continue;
+            }
+            const artistTokens = titleTokens(lir.artistName);
+            const hay = new Set(titleTokens(`${cand.info.title} ${cand.info.author || ""}`));
+            const tokenMatch = artistTokens.length ? artistTokens.filter((x) => hay.has(x)).length / artistTokens.length : 0;
+            const artistMatch = sameArtist ? 1 : tokenMatch;
+            const exactAuthor = normalizeIdentity(cand.info.author || cand.info.channel || "") === normalizeIdentity(lir.artistName);
+            const exactTitle = normalizeIdentity(cleanTitle(cand.info.title)) === normalizeIdentity(lir.trackName);
+            const pairScore = artistMatch * 60 - (lir.durationDiff || 0) * 4 + (cand.score || 0) * 0.2 + (candidates.length - ci) * 3 + (exactAuthor ? 25 : 0) + (exactTitle ? 15 : 0) - (crossLang && hasVersionMarker(cand.info.title, query) ? 80 : 0);
+            if (!chosen || pairScore > chosen.pairScore) chosen = { ...cand, lirik: lir, pairScore, audioDuration: dur };
+            if (sameArtist && !cand.preview && (lir.durationDiff || 0) <= 1.5 && !hasVersionMarker(cand.info.title, query)) break;
+          } catch (e) { console.error("[LIRIKVID kandidat]", cand.info.title, e?.message || e); }
+        }
+      };
+      await tryCandidates(await fetchPlayCandidates(query), query);
+      if ((!chosen || chosen.pairScore < 0) && crossLangLyric) {
+        const originalQuery = `${crossLangLyric.trackName || ""} ${crossLangLyric.artistName || ""}`.trim();
+        if (originalQuery && originalQuery.toLowerCase() !== query.toLowerCase()) {
+          let extra = [];
+          try { extra = await fetchPlayCandidates(originalQuery); } catch (e) { console.error("[LIRIKVID cari audio artis asli]", e?.message || e); }
+          if (extra.length) await tryCandidates(extra, originalQuery);
+          if ((!chosen || chosen.pairScore < 0) && !extra.some((c) => c.info.source === "soundcloud")) {
+            try { await tryCandidates(await fetchSoundCloudCandidates(originalQuery, 6), originalQuery); }
+            catch (e) { console.error("[LIRIKVID cari audio artis asli SoundCloud]", e?.message || e); }
+          }
+        }
       }
-    }
-    if (!chosen) throw new Error("Lirik sinkron yang cocok sama audionya nggak ketemu. Coba judul + nama artisnya ya.");
+      if (!chosen) throw new Error("Lirik sinkron yang cocok sama audionya nggak ketemu. Coba judul + nama artisnya ya.");
     let {
       info,
       audio,
@@ -1797,14 +1868,12 @@ async function runLirikvid(ctx = {}) {
     }
     if (!preview && lirik.synced) {
       const silence = await detectLeadingSilence(audio);
-      if (silence > 0) {
-        lirik.lines = lirik.lines.map(l => ({
-          ...l,
-          t: l.t + silence,
-          end: l.end + silence
-        }));
-        console.error(`[LIRIKVID] hening awal ${silence.toFixed(2)} dtk, lirik digeser`);
-      }
+        const firstLineAt = lirik.lines[0]?.t || 0;
+        const signedDiff = (chosen.audioDuration || 0) - (lirik.duration || 0);
+        if (silence > 0 && (firstLineAt < 10 || signedDiff >= silence - 0.5)) {
+          lirik.lines = lirik.lines.map((l) => ({ ...l, t: l.t + silence, end: l.end + silence }));
+          console.error(`[LIRIKVID] hening awal ${silence.toFixed(2)} dtk, lirik digeser`);
+        }
     }
     const {
       buffer
@@ -1858,4 +1927,6 @@ handler._buildAss = buildAss;
 handler._parseLrc = parseLrc;
 handler._romanizeLines = romanizeLinesIfNeeded;
 handler._probeAudioDuration = probeAudioDuration;
+handler._artistIdentityMatch = artistIdentityMatch;
+handler._titleTokens = titleTokens;
 module.exports = handler;
