@@ -5,7 +5,7 @@
  * note: sesuaikan sendiri kalau ada yang kurang
  * bantu share ke group/saluran kalian
  * sumber: https://whatsapp.com/channel/0029VbAA2N8LikgGzgo5Nu1c
- * snippets: https://github.com/vinzxyz/snippets/blob/main/lirikvid.js
+ * snippets: https://raw.githubusercontent.com/vinzxyz/snippets/main/lirikvid.js
  */
 
 const fs = require("fs");
