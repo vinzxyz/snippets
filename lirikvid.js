@@ -3,9 +3,8 @@
  * Creator: Revinza
  * Type: Plugins Universal (CJS)
  * note: sesuaikan sendiri kalau ada yang kurang
- * no hapus sumber
  * bantu share ke group/saluran kalian
- * Channel: https://whatsapp.com/channel/0029VbAA2N8LikgGzgo5Nu1c
+ * sumber: https://whatsapp.com/channel/0029VbAA2N8LikgGzgo5Nu1c
  * snippets: https://github.com/vinzxyz/snippets/blob/main/lirikvid.js
  */
 
