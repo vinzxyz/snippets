@@ -1152,6 +1152,62 @@ async function fetchLyrics(query, title, opts = {}) {
   }
   throw new Error("Liriknya nggak ketemu. Coba judul + nama artisnya ya.");
 }
+const FONT_DEFS = [
+  ["cjk", "NotoSansCJKsc-Regular.otf", "https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf"],
+  ["cjkBold", "NotoSansCJKsc-Bold.otf", "https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Bold.otf"],
+  ["sans", "NotoSans-Regular.ttf", "https://raw.githubusercontent.com/notofonts/noto-fonts/main/hinted/ttf/NotoSans/NotoSans-Regular.ttf"],
+  ["sansBold", "NotoSans-Bold.ttf", "https://raw.githubusercontent.com/notofonts/noto-fonts/main/hinted/ttf/NotoSans/NotoSans-Bold.ttf"],
+  ["arabic", "NotoNaskhArabic-Regular.ttf", "https://raw.githubusercontent.com/notofonts/noto-fonts/main/hinted/ttf/NotoNaskhArabic/NotoNaskhArabic-Regular.ttf"],
+  ["thai", "NotoSansThai-Regular.ttf", "https://raw.githubusercontent.com/notofonts/noto-fonts/main/hinted/ttf/NotoSansThai/NotoSansThai-Regular.ttf"],
+  ["devanagari", "NotoSansDevanagari-Regular.ttf", "https://raw.githubusercontent.com/notofonts/noto-fonts/main/hinted/ttf/NotoSansDevanagari/NotoSansDevanagari-Regular.ttf"]
+];
+let ACTIVE_FONTS = null;
+let fontsPromise = null;
+async function ensureFonts() {
+  if (ACTIVE_FONTS) return ACTIVE_FONTS;
+  if (fontsPromise) return fontsPromise;
+  fontsPromise = (async () => {
+    const dir = path.join(CACHE_DIR, "fonts");
+    const out = { dir };
+    try { fs.mkdirSync(dir, { recursive: true }); } catch { return null; }
+    await Promise.all(FONT_DEFS.map(async ([key, name, url]) => {
+      const file = path.join(dir, name);
+      try {
+        if (fs.existsSync(file) && fs.statSync(file).size > 20000) { out[key] = file; return; }
+        const res = await fetch(url, { signal: AbortSignal.timeout(90000) });
+        if (!res.ok) return;
+        const buf = Buffer.from(await res.arrayBuffer());
+        if (buf.length < 20000) return;
+        const tmp = file + ".part";
+        fs.writeFileSync(tmp, buf);
+        fs.renameSync(tmp, file);
+        out[key] = file;
+      } catch {}
+    }));
+    if (!out.cjk && !out.sans) return null;
+    ACTIVE_FONTS = out;
+    return out;
+  })();
+  try { return await fontsPromise; } finally { fontsPromise = null; }
+}
+function scriptKind(text) {
+  const t = String(text || "");
+  if (/[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af\u1100-\u11ff]/.test(t)) return "cjk";
+  if (/[\u0600-\u06ff\u0750-\u077f\ufb50-\ufdff\ufe70-\ufeff]/.test(t)) return "arabic";
+  if (/[\u0e00-\u0e7f]/.test(t)) return "thai";
+  if (/[\u0900-\u097f]/.test(t)) return "devanagari";
+  return "sans";
+}
+function assFontName(text, fonts) {
+  if (!fonts) return "DejaVu Sans";
+  const kind = scriptKind(text);
+  if (kind === "cjk" && fonts.cjk) return "Noto Sans CJK SC";
+  if (kind === "arabic" && fonts.arabic) return "Noto Naskh Arabic";
+  if (kind === "thai" && fonts.thai) return "Noto Sans Thai";
+  if (kind === "devanagari" && fonts.devanagari) return "Noto Sans Devanagari";
+  if (fonts.sans) return "Noto Sans";
+  return "DejaVu Sans";
+}
 function assTime(sec) {
   sec = Math.max(0, sec);
   const h = Math.floor(sec / 3600);
@@ -1211,7 +1267,8 @@ function lyricBlock(text) {
     fs: 28
   };
 }
-function buildAss(lines, duration, waveFrames = []) {
+function buildAss(lines, duration, waveFrames = [], fonts = null) {
+  const fontName = assFontName(lines.map(l => l.text).join(" "), fonts);
   const head = `[Script Info]
 ScriptType: v4.00+
 PlayResX: 720
@@ -1220,9 +1277,9 @@ WrapStyle: 2
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Lirik,DejaVu Sans,46,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1
-Style: Titik,DejaVu Sans,26,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1
-Style: Wave,DejaVu Sans,10,&H14FFFFFF,&H14FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1
+Style: Lirik,${fontName},46,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1
+Style: Titik,${fontName},26,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1
+Style: Wave,${fontName},10,&H14FFFFFF,&H14FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -1273,12 +1330,20 @@ function fitText(text, maxChars) {
   const t = String(text || "").replace(/\s+/g, " ").trim();
   return t.length > maxChars ? t.slice(0, maxChars - 1).trimEnd() + "…" : t;
 }
-function fontFile(bold) {
+function fontFile(bold, text) {
+  const f = ACTIVE_FONTS;
+  if (f) {
+    const kind = scriptKind(text);
+    if (kind === "cjk" && (bold ? f.cjkBold : f.cjk)) return bold ? f.cjkBold : f.cjk;
+    if (kind !== "sans" && f[kind]) return f[kind];
+    if (bold ? f.sansBold : f.sans) return bold ? f.sansBold : f.sans;
+    if (f.cjk) return f.cjk;
+  }
   const cands = bold ? ["/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"] : ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"];
   return cands.find(p => fs.existsSync(p)) || null;
 }
 function drawText(text, x, y, size, bold, color = "white") {
-  const f = fontFile(bold);
+  const f = fontFile(bold, text);
   const esc = String(text || "").replace(/\\/g, "\\\\").replace(/:/g, "\\:").replace(/'/g, "\\'").replace(/%/g, "\\%");
   return `drawtext=${f ? `fontfile='${f}':` : ""}text='${esc}':x=${x}:y=${y}:fontsize=${size}:fontcolor=${color}`;
 }
@@ -1496,8 +1561,9 @@ async function renderLirikVideo({
         end: start + (i + 1) * step
       }));
     }
+    const fonts = await ensureFonts().catch(() => null);
     const waveFrames = await analyzeWaveBars(audioPath, duration).catch(() => []);
-    fs.writeFileSync(assPath, buildAss(displayLines, duration, waveFrames));
+    fs.writeFileSync(assPath, buildAss(displayLines, duration, waveFrames, fonts));
     let displayTitle = cleanTitle(title);
     const artistPrefix = String(artist || "").split(",")[0].trim();
     if (artistPrefix && displayTitle.toLowerCase().startsWith(artistPrefix.toLowerCase())) {
@@ -1517,7 +1583,7 @@ async function renderLirikVideo({
     const vinylFilter = ["[1:v]scale=84:84:force_original_aspect_ratio=increase,crop=84:84,format=rgba," + `geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='${labelAlpha}'[label]`, "[0:v][label]overlay=x=86:y=86,format=rgba," + "geq=r='if(lte(hypot(X-128,Y-128),8),12,r(X,Y))'" + ":g='if(lte(hypot(X-128,Y-128),8),12,g(X,Y))'" + ":b='if(lte(hypot(X-128,Y-128),8),14,b(X,Y))'" + ":a='alpha(X,Y)'[out]"].join(";");
     await run("ffmpeg", ["-y", "-v", "error", "-i", vinylPamPath, "-i", coverPath, "-filter_complex", vinylFilter, "-map", "[out]", "-frames:v", "1", vinylPath], 60000);
     const assEsc = assPath.replace(/\\/g, "/").replace(/:/g, "\\:");
-    const finalFilter = ["[2:v]scale=104:104,format=rgba,rotate='2*PI*t/3.6':ow=104:oh=104:c=none[vinyl]", "[0:v][vinyl]overlay=x=150:y=712[tmp1]", "[3:v]scale=104:104:force_original_aspect_ratio=increase,crop=104:104,format=rgba," + `geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='${coverAlpha}'[cover]`, "[tmp1][cover]overlay=x=88:y=712[tmp2]", `[tmp2]ass='${assEsc}'[outv]`].join(";");
+    const finalFilter = ["[2:v]scale=104:104,format=rgba,rotate='2*PI*t/3.6':ow=104:oh=104:c=none[vinyl]", "[0:v][vinyl]overlay=x=150:y=712[tmp1]", "[3:v]scale=104:104:force_original_aspect_ratio=increase,crop=104:104,format=rgba," + `geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='${coverAlpha}'[cover]`, "[tmp1][cover]overlay=x=88:y=712[tmp2]", `[tmp2]ass='${assEsc}'${fonts?.dir ? `:fontsdir='${fonts.dir.replace(/\\/g, "/").replace(/:/g, "\\:")}'` : ""}[outv]`].join(";");
     await run("ffmpeg", ["-y", "-v", "error", "-loop", "1", "-framerate", "30", "-i", bgPath, "-i", audioPath, "-loop", "1", "-framerate", "30", "-i", vinylPath, "-loop", "1", "-framerate", "30", "-i", coverPath, "-filter_complex", finalFilter, "-map", "[outv]", "-map", "1:a", "-t", String(duration), "-r", "30", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-g", "60", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", outPath]);
     return {
       buffer: fs.readFileSync(outPath),
