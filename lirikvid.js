@@ -627,6 +627,33 @@ function hasVersionMarker(title, query) {
   return VERSION_MARKERS.some((w) => name.includes(w) && !q.includes(w));
 }
 
+function scriptVariants(s) {
+  const raw = String(s || "").trim();
+  if (!raw) return [];
+  let simp = raw;
+  for (const [trad, simple] of Object.entries(TRAD_TO_SIMP)) simp = simp.split(trad).join(simple);
+  const simpToTrad = {};
+  for (const [trad, simple] of Object.entries(TRAD_TO_SIMP)) {
+    if (trad.length === 1 && simple.length === 1 && trad !== simple && !simpToTrad[simple]) simpToTrad[simple] = trad;
+  }
+  const trad = [...simp].map((c) => simpToTrad[c] || c).join("");
+  return [...new Set([raw, simp, trad].filter(Boolean))];
+}
+function soundCloudQueriesForLyric(lir, initialQuery) {
+  const track = String(lir?.trackName || "").trim();
+  const artist = String(lir?.artistName || "").trim();
+  const aliases = artistAliases(artist);
+  const out = [];
+  const add = (q) => { const v = String(q || "").replace(/\s+/g, " ").trim(); if (v && !out.includes(v)) out.push(v); };
+  for (const t of scriptVariants(track)) for (const a of scriptVariants(artist)) add(`${t} ${a}`);
+  for (const a of scriptVariants(artist)) for (const t of scriptVariants(track)) add(`${a} ${t}`);
+  for (const t of scriptVariants(track)) add(t);
+  for (const a of [...scriptVariants(artist), ...aliases.flatMap((x) => scriptVariants(x))]) add(a);
+  for (const alias of aliases) for (const t of scriptVariants(track)) add(`${t} ${alias}`);
+  add(initialQuery);
+  return out;
+}
+
 function scoreVideo(query, video, index, wantLong) {
   const rel = relevance(query, video);
   let score = rel * 100 - index * 1.5;
@@ -819,31 +846,42 @@ async function fetchCanonical(query) {
     return null;
   }
 }
-async function fetchSoundCloudCandidates(query, limit = 4) {
-  const cid = await soundCloudClientId();
-  const searches = [query];
+async function fetchSoundCloudCandidates(query, limit = 4, opts = {}) {
+  let cid = await soundCloudClientId();
+  const searches = [...new Set([query, ...(Array.isArray(opts.queries) ? opts.queries : [])].map((x) => String(x || "").replace(/\s+/g, " ").trim()).filter(Boolean))];
   const byId = new Map();
-  for (const q2 of searches) {
-    const {
-      data: j2
-    } = await axios.get("https://api-v2.soundcloud.com/search/tracks", {
-      timeout: 30000,
-      headers: {
-        "User-Agent": UA
-      },
-      params: {
-        q: q2,
-        client_id: cid,
-        limit: 50
+  const searchOnce = async (q2) => {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const { data: j2 } = await axios.get("https://api-v2.soundcloud.com/search/tracks", {
+          timeout: 30000,
+          headers: { "User-Agent": UA },
+          params: { q: q2, client_id: cid, limit: 50 }
+        });
+        const collection = Array.isArray(j2?.collection) ? j2.collection : [];
+        console.error(`[LIRIKVID] SoundCloud q="${q2}" hasil=${collection.length}${attempt ? " (retry)" : ""}`);
+        if (collection.length || attempt) return collection;
+      } catch (e) {
+        console.error(`[LIRIKVID] SoundCloud q="${q2}" gagal${attempt ? " (retry)" : ""}:`, e?.message || e);
+        if (attempt) return [];
+        scClientIdCache = null;
+        cid = await soundCloudClientId().catch(() => cid);
       }
-    }).catch(() => ({
-      data: {}
-    }));
-    for (const t of j2.collection || []) if (!byId.has(t.id)) byId.set(t.id, t);
-  }
-  const j = {
-    collection: [...byId.values()]
+      await new Promise((r) => setTimeout(r, 800));
+    }
+    return [];
   };
+  for (const q2 of searches) {
+    for (const t of await searchOnce(q2)) {
+      const prev = byId.get(t.id);
+      if (!prev) byId.set(t.id, { t, hits: 1 });
+      else prev.hits++;
+    }
+  }
+  const j = { collection: [...byId.values()].map((x) => x.t) };
+  const hitsById = new Map([...byId.entries()].map(([id, x]) => [id, x.hits]));
+  console.error(`[LIRIKVID] SoundCloud gabungan unik=${j.collection.length} dari ${searches.length} query`);
+
   const q = String(query || "").toLowerCase();
   const junk = ["remix", "slowed", "reverb", "sped up", "nightcore", "karaoke", "instrumental", "backing track", "cover", "live", "acoustic", "dj ", "breakbeat", "funkot", "koplo", "keroncong", "guitar", "acapella", "edit audio", "looped", "chip", "pitched", "demo", "music video", "official video", "rearrangement", "mashup", "tribute", "dj版", "合唱", "伴奏", "节奏版", "降速版", "加速版", "翻唱"];
   const cands = (j.collection || []).filter(t => t.duration >= 60000 && t.duration <= 900000).map(t => {
@@ -851,12 +889,17 @@ async function fetchSoundCloudCandidates(query, limit = 4) {
     let score = relevance(query, { title: t.title, author: "" }) * 70 + relevance(query, { title: t.title, author: t.user?.username }) * 30 + relevance(query, { title: "", author: t.user?.username }) * 10;
     const name = `${t.title || ""} ${t.user?.username || ""}`.toLowerCase();
     for (const w of junk) if (name.includes(w) && !q.includes(w)) score -= 35;
-    return {
-      t,
-      plain,
-      score
-    };
-  }).filter(c => c.plain.length && c.score >= 40).sort((a, b) => b.score - a.score).slice(0, 8);
+      const sameArtist = opts.artist ? artistIdentityMatch(opts.artist, t.title, t.user?.username || "") : false;
+      if (sameArtist) score += 120;
+      if (opts.track && normalizeIdentity(t.title).includes(normalizeIdentity(opts.track))) score += 60;
+      if (opts.artist && hasVersionMarker(t.title, query)) score -= 80;
+      score += Math.min(15, ((hitsById.get(t.id) || 1) - 1) * 5);
+      if (opts.duration) score -= Math.min(90, Math.abs((t.duration || 0) / 1000 - opts.duration) * 2);
+    return { t, plain, score, sameArtist };
+  }).filter((c) => c.plain.length && (c.score >= 40 || (c.sameArtist && c.score >= 20)))
+    .sort((a, b) => b.score - a.score)
+    .slice(0, Math.min(32, Math.max(limit * 4, 16)));
+  console.error(`[LIRIKVID] SoundCloud kandidat pool=${cands.length} limit=${limit}: ` + cands.slice(0, 12).map((c) => `"${c.t.title || ""}" - ${c.t.user?.username || ""} (${Math.round((c.t.duration || 0) / 1000)}dtk, skor=${Math.round(c.score)}${c.sameArtist ? ", seartis" : ""})`).join(" | "));
   const results = [];
   let lastErr = null;
   for (const {
@@ -948,9 +991,7 @@ async function fetchSoundCloudCandidates(query, limit = 4) {
         provider: "SoundCloud publik",
         score
       });
-    } catch (e) {
-      lastErr = e;
-    }
+    } catch (e) { lastErr = e; console.error("[LIRIKVID] SoundCloud kandidat gagal unduh:", t.title, "-", t.user?.username || "", "alasan:", e?.message || e); }
   }
   if (!results.length) throw lastErr || new Error("SoundCloud tidak punya versi full yang cocok");
   return results;
@@ -1815,9 +1856,10 @@ async function runLirikvid(ctx = {}) {
         for (let ci = 0; ci < candidates.length; ci++) {
           const cand = candidates[ci];
           const audioKey = `${cand.info.title || ""}|${cand.info.author || cand.info.channel || ""}`.toLowerCase();
-          if (seenAudio.has(audioKey)) continue;
+          if (seenAudio.has(audioKey)) { console.error("[LIRIKVID] kandidat dilewati (duplikat):", cand.info.title, "-", cand.info.author || cand.info.channel || ""); continue; }
           seenAudio.add(audioKey);
           const dur = await probeAudioDuration(cand.audio);
+          console.error(`[LIRIKVID] kandidat audio: "${cand.info.title || ""}" - ${cand.info.author || cand.info.channel || ""} sumber=${cand.info.source || "?"} durasi=${Math.round(dur)}dtk${cand.preview ? " preview" : ""}`);
           try {
             const lir = await fetchLyrics(lyricQuery, cand.info.title, {
               artist: cand.info.author || cand.info.channel || "",
@@ -1827,7 +1869,7 @@ async function runLirikvid(ctx = {}) {
             const sameArtist = artistIdentityMatch(lir.artistName, cand.info.title, cand.info.author || cand.info.channel || "");
             if (crossLang && !crossLangLyric) crossLangLyric = lir;
             if (crossLang && !sameArtist) {
-              console.error("[LIRIKVID pasangan ditolak] artis audio beda dari artis lirik:", cand.info.title, "-", cand.info.author || cand.info.channel || "", "vs", lir.trackName, "-", lir.artistName);
+              console.error(`[LIRIKVID] pasangan ditolak (artis beda): audio="${cand.info.title || ""}" - ${cand.info.author || cand.info.channel || ""} (${Math.round(dur)}dtk) vs lirik="${lir.trackName || ""}" - ${lir.artistName || ""} (${Math.round(lir.duration || 0)}dtk, selisih=${Math.round(lir.durationDiff || 0)}dtk)`);
               continue;
             }
             const artistTokens = titleTokens(lir.artistName);
@@ -1838,8 +1880,9 @@ async function runLirikvid(ctx = {}) {
             const exactTitle = normalizeIdentity(cleanTitle(cand.info.title)) === normalizeIdentity(lir.trackName);
             const pairScore = artistMatch * 60 - (lir.durationDiff || 0) * 4 + (cand.score || 0) * 0.2 + (candidates.length - ci) * 3 + (exactAuthor ? 25 : 0) + (exactTitle ? 15 : 0) - (crossLang && hasVersionMarker(cand.info.title, query) ? 80 : 0);
             if (!chosen || pairScore > chosen.pairScore) chosen = { ...cand, lirik: lir, pairScore, audioDuration: dur };
+            console.error(`[LIRIKVID] pasangan diterima: audio="${cand.info.title || ""}" - ${cand.info.author || cand.info.channel || ""} (${Math.round(dur)}dtk) lirik="${lir.trackName || ""}" - ${lir.artistName || ""} (${Math.round(lir.duration || 0)}dtk, selisih=${Math.round(lir.durationDiff || 0)}dtk, skor=${Math.round(pairScore)})`);
             if (sameArtist && !cand.preview && (lir.durationDiff || 0) <= 1.5 && !hasVersionMarker(cand.info.title, query)) break;
-          } catch (e) { console.error("[LIRIKVID kandidat]", cand.info.title, e?.message || e); }
+          } catch (e) { console.error("[LIRIKVID] kandidat ditolak (lirik tidak cocok/ketemu):", cand.info.title, "-", cand.info.author || cand.info.channel || "", "alasan:", e?.message || e); }
         }
       };
       await tryCandidates(await fetchPlayCandidates(query), query);
@@ -1849,8 +1892,10 @@ async function runLirikvid(ctx = {}) {
           let extra = [];
           try { extra = await fetchPlayCandidates(originalQuery); } catch (e) { console.error("[LIRIKVID cari audio artis asli]", e?.message || e); }
           if (extra.length) await tryCandidates(extra, originalQuery);
-          if ((!chosen || chosen.pairScore < 0) && !extra.some((c) => c.info.source === "soundcloud")) {
-            try { await tryCandidates(await fetchSoundCloudCandidates(originalQuery, 6), originalQuery); }
+          if (!chosen || chosen.pairScore < 0) {
+            const scQueries = soundCloudQueriesForLyric(crossLangLyric, query);
+            console.error("[LIRIKVID] cari SoundCloud multi-query:", scQueries.join(" | "));
+            try { await tryCandidates(await fetchSoundCloudCandidates(originalQuery, 8, { queries: scQueries, artist: crossLangLyric.artistName, track: crossLangLyric.trackName, duration: crossLangLyric.duration }), originalQuery); }
             catch (e) { console.error("[LIRIKVID cari audio artis asli SoundCloud]", e?.message || e); }
           }
         }
@@ -1928,5 +1973,6 @@ handler._parseLrc = parseLrc;
 handler._romanizeLines = romanizeLinesIfNeeded;
 handler._probeAudioDuration = probeAudioDuration;
 handler._artistIdentityMatch = artistIdentityMatch;
+handler._soundCloudQueriesForLyric = soundCloudQueriesForLyric;
 handler._titleTokens = titleTokens;
 module.exports = handler;
