@@ -1597,6 +1597,47 @@ async function detectLeadingSilence(buffer) {
     });
   }
 }
+const NON_LATIN_RE = /[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af\u0600-\u06ff\u0750-\u077f\u0e00-\u0e7f\u0900-\u097f]/g;
+const LATIN_RE = /[A-Za-z\u00c0-\u024f\u1e00-\u1eff]/g;
+function isMostlyNonLatin(lines) {
+  const text = (lines || []).map(l => l.text || "").join(" ");
+  const nonLatin = (text.match(NON_LATIN_RE) || []).length;
+  const latin = (text.match(LATIN_RE) || []).length;
+  return nonLatin >= 10 && nonLatin > latin;
+}
+async function romanizeChunk(texts) {
+  const q = texts.join("\n");
+  const res = await fetch("https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=rm&q=" + encodeURIComponent(q), {
+    headers: { "User-Agent": "Mozilla/5.0" },
+    signal: AbortSignal.timeout(20000)
+  });
+  if (!res.ok) throw new Error("romanize " + res.status);
+  const j = await res.json();
+  const seg = Array.isArray(j?.[0]) ? j[0] : [];
+  const out = seg.length ? String(seg[seg.length - 1]?.[3] || "") : "";
+  return out.split("\n").map(s => s.trim());
+}
+async function romanizeLinesIfNeeded(lines) {
+  if (!Array.isArray(lines) || !lines.length || !isMostlyNonLatin(lines)) return lines;
+  const out = lines.map(l => ({ ...l }));
+  for (let i = 0; i < out.length; i += 10) {
+    const chunk = out.slice(i, i + 10);
+    try {
+      const translated = await romanizeChunk(chunk.map(l => l.text));
+      if (translated.length === chunk.length && translated.every(t => t && (t.match(NON_LATIN_RE) || []).length <= (t.match(LATIN_RE) || []).length)) {
+        chunk.forEach((l, k) => { l.text = translated[k]; });
+        continue;
+      }
+      for (const l of chunk) {
+        try {
+          const single = await romanizeChunk([l.text]);
+          if (single[0] && (single[0].match(NON_LATIN_RE) || []).length <= (single[0].match(LATIN_RE) || []).length) l.text = single[0];
+        } catch {}
+      }
+    } catch {}
+  }
+  return out;
+}
 async function renderLirikVideo({
   title,
   artist,
@@ -1633,6 +1674,7 @@ async function renderLirikVideo({
         end: start + (i + 1) * step
       }));
     }
+    if (displayLines.length) displayLines = await romanizeLinesIfNeeded(displayLines).catch(() => displayLines);
     const fonts = await ensureFonts().catch(() => null);
     const waveFrames = await analyzeWaveBars(audioPath, duration).catch(() => []);
     fs.writeFileSync(assPath, buildAss(displayLines, duration, waveFrames, fonts));
@@ -1814,5 +1856,6 @@ handler._fetchSoundCloudCandidates = fetchSoundCloudCandidates;
 handler._detectLeadingSilence = detectLeadingSilence;
 handler._buildAss = buildAss;
 handler._parseLrc = parseLrc;
+handler._romanizeLines = romanizeLinesIfNeeded;
 handler._probeAudioDuration = probeAudioDuration;
 module.exports = handler;
